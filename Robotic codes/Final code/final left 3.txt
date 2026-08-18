@@ -1,0 +1,336 @@
+#include <Ultrasonic.h>
+#include <Servo.h>
+#include <Wire.h>
+#include <Adafruit_MPU6050.h>
+#include <Adafruit_Sensor.h>
+#include <SoftwareSerial.h>
+
+#define PIN_TRIG 9
+#define PIN_ECHO 10
+#define PIN_SERVO 5
+
+#define PIN_MOTOR_LEFT 13
+#define PIN_MOTOR_CENTER 6
+#define PIN_MOTOR_RIGHT 11
+#define PIN_MOTOR_BACK1 A1
+#define PIN_MOTOR_BACK2 A2
+
+#define PIN_LDR A0
+#define PIN_NIGHT_LED 7
+#define PIN_BUZZER 3
+
+#define PIN_IR_LEFT 2
+#define PIN_IR_RIGHT 4
+
+#define PIN_BT_RX 8
+#define PIN_BT_TX 12
+
+Ultrasonic sensor(PIN_TRIG, PIN_ECHO);
+Servo servoMotor;
+Adafruit_MPU6050 imu;
+SoftwareSerial bluetooth(PIN_BT_RX, PIN_BT_TX);
+
+const String shoeId = "LS";
+
+bool holeLeftActive = false;
+int irDebounceLeft = 0;
+int irPreviousLeft = 1;
+
+bool holeRightActive = false;
+int irDebounceRight = 0;
+int irPreviousRight = 1;
+
+bool holeConfirmed = false;
+
+int scanIndex = 0;
+int scanStep = 0;
+unsigned long stepTimer = 0;
+int distance = 0;
+bool isTracking = false;
+int trackedMotorPin = -1;
+unsigned long blinkTimer = 0;
+bool blinkState = false;
+
+bool buzzerActive = false;
+int buzzerLevel = 0;
+unsigned long buzzerTimer = 0;
+int buzzerCounter = 0;
+
+const int OBST_LIMIT = 50;
+const int DANGER_LIMIT = 20;
+const int FALL_LIMIT = 20;
+const int SERVO_DELAY = 300;
+const int PRIORITY_OBSTACLE = 1;
+const int PRIORITY_HOLE = 2;
+const int PRIORITY_FALL = 3;
+
+void setMotor(int pin, bool state) {
+  digitalWrite(pin, state ? HIGH : LOW);
+}
+
+void stopAll() {
+  setMotor(PIN_MOTOR_LEFT, false);
+  setMotor(PIN_MOTOR_CENTER, false);
+  setMotor(PIN_MOTOR_RIGHT, false);
+  setMotor(PIN_MOTOR_BACK1, false);
+  setMotor(PIN_MOTOR_BACK2, false);
+  setMotor(PIN_NIGHT_LED, false);
+}
+
+void sendMessage(String msg) {
+  bluetooth.println(shoeId + ":" + msg);
+}
+
+int getMotorForAngle(int angle) {
+  if (angle == 45) return PIN_MOTOR_LEFT;
+  if (angle == 90) return PIN_MOTOR_CENTER;
+  return PIN_MOTOR_RIGHT;
+}
+
+String getLabelForAngle(int angle) {
+  if (angle == 45) return "L";
+  if (angle == 90) return "C";
+  return "R";
+}
+
+void activateBuzzer(int priority) {
+  if (!buzzerActive || priority > buzzerLevel) {
+    buzzerLevel = priority;
+    buzzerActive = true;
+    buzzerCounter = 0;
+    buzzerTimer = millis();
+    noTone(PIN_BUZZER);
+  }
+}
+
+void updateBuzzer() {
+  if (!buzzerActive) return;
+
+  if (buzzerLevel == PRIORITY_FALL) {
+    if (buzzerCounter >= 10) { buzzerActive = false; noTone(PIN_BUZZER); return; }
+    if (millis() - buzzerTimer >= 100) {
+      buzzerTimer = millis();
+      tone(PIN_BUZZER, (buzzerCounter % 2 == 0) ? 1400 : 500, 90);
+      buzzerCounter++;
+    }
+  } else if (buzzerLevel == PRIORITY_HOLE) {
+    if (buzzerCounter == 0) { tone(PIN_BUZZER, 400, 600); buzzerTimer = millis(); buzzerCounter = 1; }
+    if (millis() - buzzerTimer >= 600) { buzzerActive = false; }
+  } else if (buzzerLevel == PRIORITY_OBSTACLE) {
+    if (buzzerCounter == 0) { tone(PIN_BUZZER, 1000, 200); buzzerTimer = millis(); buzzerCounter = 1; }
+    if (millis() - buzzerTimer >= 200) { buzzerActive = false; }
+  }
+}
+
+void checkFall() {
+  sensors_event_t accel, gyro, temp;
+  imu.getEvent(&accel, &gyro, &temp);
+
+  float force = sqrt(accel.acceleration.x * accel.acceleration.x +
+                      accel.acceleration.y * accel.acceleration.y +
+                      accel.acceleration.z * accel.acceleration.z);
+
+  if (force > FALL_LIMIT) {
+    Serial.println("FALL");
+    activateBuzzer(PRIORITY_FALL);
+    sendMessage("F");
+  }
+}
+
+void checkHole() {
+  int readingLeft = digitalRead(PIN_IR_LEFT);
+  int readingRight = digitalRead(PIN_IR_RIGHT);
+
+  if (readingLeft == irPreviousLeft) {
+    irDebounceLeft++;
+  } else {
+    irDebounceLeft = 0;
+    irPreviousLeft = readingLeft;
+  }
+
+  if (readingRight == irPreviousRight) {
+    irDebounceRight++;
+  } else {
+    irDebounceRight = 0;
+    irPreviousRight = readingRight;
+  }
+
+  bool holeLeft = false;
+  if (readingLeft == 0 && irDebounceLeft >= 3) {
+    holeLeft = true;
+    if (!holeLeftActive) {
+      holeLeftActive = true;
+      Serial.println("LEFT HOLE detected!");
+    }
+  } else if (readingLeft == 1 && irDebounceLeft >= 6) {
+    if (holeLeftActive) {
+      holeLeftActive = false;
+      Serial.println("LEFT clear.");
+    }
+  }
+
+  bool holeRight = false;
+  if (readingRight == 0 && irDebounceRight >= 3) {
+    holeRight = true;
+    if (!holeRightActive) {
+      holeRightActive = true;
+      Serial.println("RIGHT HOLE detected!");
+    }
+  } else if (readingRight == 1 && irDebounceRight >= 6) {
+    if (holeRightActive) {
+      holeRightActive = false;
+      Serial.println("RIGHT clear.");
+    }
+  }
+
+  if (holeLeft && holeRight) {
+    if (!holeConfirmed) {
+      holeConfirmed = true;
+      Serial.println("FULL HOLE DETECTED!");
+      activateBuzzer(PRIORITY_HOLE);
+      sendMessage("H");
+    }
+  } else if (holeLeft && !holeRight) {
+    Serial.println("LEFT EDGE DETECTED!");
+    setMotor(PIN_MOTOR_LEFT, true);
+    activateBuzzer(PRIORITY_HOLE);
+    setMotor(PIN_MOTOR_LEFT, false);
+    sendMessage("HL");
+    holeConfirmed = false;
+  } else if (!holeLeft && holeRight) {
+    Serial.println("RIGHT EDGE DETECTED!");
+    setMotor(PIN_MOTOR_RIGHT, true);
+    activateBuzzer(PRIORITY_HOLE);
+    setMotor(PIN_MOTOR_RIGHT, false);
+    sendMessage("HR");
+    holeConfirmed = false;
+  } else {
+    if (holeConfirmed) {
+      holeConfirmed = false;
+      Serial.println("All clear.");
+    }
+  }
+}
+
+void checkLight() {
+  int level = analogRead(PIN_LDR);
+  if (level > 450) {
+    setMotor(PIN_NIGHT_LED, true);
+  } else if (level < 350) {
+    setMotor(PIN_NIGHT_LED, false);
+  }
+}
+
+void doSweep() {
+  int angles[3] = {45, 90, 135};
+  int angle = angles[scanIndex];
+
+  switch(scanStep) {
+    case 0:
+      servoMotor.write(angle);
+      stepTimer = millis();
+      scanStep = 1;
+      break;
+
+    case 1:
+      if (millis() - stepTimer >= SERVO_DELAY) {
+        scanStep = 2;
+      }
+      break;
+
+    case 2:
+      distance = sensor.read();
+      Serial.print(angle);
+      Serial.print(":");
+      Serial.println(distance);
+
+      if (distance > 0 && distance < OBST_LIMIT) {
+        int motor = getMotorForAngle(angle);
+        setMotor(motor, true);
+        activateBuzzer(PRIORITY_OBSTACLE);
+        sendMessage(getLabelForAngle(angle));
+
+        isTracking = true;
+        trackedMotorPin = motor;
+        scanStep = 0;
+      } else {
+        setMotor(PIN_MOTOR_LEFT, false);
+        setMotor(PIN_MOTOR_CENTER, false);
+        setMotor(PIN_MOTOR_RIGHT, false);
+
+        scanIndex++;
+        if (scanIndex >= 3) scanIndex = 0;
+        scanStep = 0;
+      }
+      break;
+  }
+}
+
+void doTracking() {
+  distance = sensor.read();
+
+  if (distance > 0 && distance < OBST_LIMIT) {
+    setMotor(trackedMotorPin, true);
+
+    if (distance < DANGER_LIMIT) {
+      Serial.println("URGENT: Too close!");
+      activateBuzzer(PRIORITY_OBSTACLE);
+
+      int speed = map(distance, 0, DANGER_LIMIT, 50, 300);
+      if (millis() - blinkTimer >= speed) {
+        blinkTimer = millis();
+        blinkState = !blinkState;
+        setMotor(PIN_MOTOR_BACK1, blinkState);
+        setMotor(PIN_MOTOR_BACK2, blinkState);
+      }
+    } else {
+      setMotor(PIN_MOTOR_BACK1, false);
+      setMotor(PIN_MOTOR_BACK2, false);
+    }
+
+  } else {
+    setMotor(trackedMotorPin, false);
+    setMotor(PIN_MOTOR_BACK1, false);
+    setMotor(PIN_MOTOR_BACK2, false);
+
+    isTracking = false;
+    trackedMotorPin = -1;
+    scanStep = 0;
+    blinkState = false;
+  }
+}
+
+void setup() {
+  Serial.begin(9600);
+  bluetooth.begin(9600);
+  servoMotor.attach(PIN_SERVO);
+
+  pinMode(PIN_MOTOR_LEFT, OUTPUT);
+  pinMode(PIN_MOTOR_CENTER, OUTPUT);
+  pinMode(PIN_MOTOR_RIGHT, OUTPUT);
+  pinMode(PIN_MOTOR_BACK1, OUTPUT);
+  pinMode(PIN_MOTOR_BACK2, OUTPUT);
+  pinMode(PIN_NIGHT_LED, OUTPUT);
+  pinMode(PIN_IR_LEFT, INPUT_PULLUP);
+  pinMode(PIN_IR_RIGHT, INPUT_PULLUP);
+
+  if (!imu.begin()) {
+    Serial.println("IMU FAIL");
+    while (1);
+  }
+
+  servoMotor.write(45);
+  Serial.println("Left shoe ready.");
+}
+
+void loop() {
+  updateBuzzer();
+  checkFall();
+  checkHole();
+  checkLight();
+  if (isTracking) {
+    doTracking();
+  } else {
+    doSweep();
+  }
+}
