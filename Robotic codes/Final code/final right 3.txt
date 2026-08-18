@@ -16,7 +16,7 @@
 #define PIN_IR_LEFT 2
 #define PIN_IR_RIGHT 4
 #define PIN_BT_RX 8
-#define PIN_BT_TX 4
+#define PIN_BT_TX 12
 
 Ultrasonic ultrasonic(PIN_TRIG, PIN_ECHO);
 Servo servo;
